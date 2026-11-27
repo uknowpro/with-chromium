@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  with-chromium [--visible] --check
+  with-chromium [--visible] -- COMMAND [ARG ...]
+  with-chromium --attach -- COMMAND [ARG ...]
+
+Runs a command with CHROMIUM_CDP_WS_URL and CHROMIUM_CDP_PORT in its environment.
+Temporary sessions also provide CHROMIUM_CDP_URL for HTTP discovery.
+Set CHROMIUM_BIN to use a specific Chrome or Chromium executable.
+Set CHROMIUM_USER_DATA_DIR to select which running browser to attach to.
+EOF
+}
+
+fail() {
+  printf 'with-chromium: %s\n' "$*" >&2
+  exit 1
+}
+
+browser_args=()
+mode=launch
+case ${1:-} in
+  --attach) mode=attach; shift ;;
+  --visible) shift ;;
+  *) browser_args+=(--headless=new) ;;
+esac
+
+case ${1:-} in
+  --check)
+    [[ $mode == launch ]] || fail 'Use --attach with a command after --.'
+    [[ $# -eq 1 ]] || fail 'Use --check without a command.'
+    ;;
+  --)
+    [[ $# -gt 1 ]] || fail 'Provide a command after --.'
+    ;;
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
+
+profile=
+browser_pid=
+command_pid=
+
+cleanup() {
+  local attempt
+  if [[ -n $command_pid ]]; then
+    kill "$command_pid" 2>/dev/null || true
+  fi
+  if [[ -n $browser_pid ]]; then
+    kill "$browser_pid" 2>/dev/null || true
+    for ((attempt = 0; attempt < 20; attempt++)); do
+      kill -0 "$browser_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$browser_pid" 2>/dev/null || true
+    wait "$browser_pid" 2>/dev/null || true
+  fi
+  [[ -n $profile ]] || return 0
+  # Browser subprocesses may still be closing files after the main process exits.
+  for ((attempt = 0; attempt < 5; attempt++)); do
+    if rm -rf -- "$profile" 2>/dev/null; then
+      return
+    fi
+    sleep 0.2
+  done
+  printf 'with-chromium: Could not remove temporary profile %s\n' "$profile" >&2
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+read_endpoint() {
+  local port_file=$1 raw_port= browser_path=
+  [[ -f $port_file && -r $port_file ]] || return 1
+  {
+    IFS= read -r raw_port || return 1
+    IFS= read -r browser_path || [[ -n $browser_path ]] || return 1
+  } <"$port_file"
+  [[ $raw_port =~ ^[0-9]{1,5}$ && $browser_path =~ ^/devtools/browser/[A-Za-z0-9_-]+$ ]] || return 1
+  ((10#$raw_port >= 1 && 10#$raw_port <= 65535)) || return 1
+  port=$((10#$raw_port))
+  cdp_ws_url="ws://127.0.0.1:$port$browser_path"
+}
+
+launch_browser() {
+  local browser=${CHROMIUM_BIN:-} candidate attempt
+  if [[ -z $browser ]]; then
+    for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
+      if browser=$(command -v "$candidate"); then
+        break
+      fi
+    done
+  fi
+  [[ -n $browser ]] && command -v "$browser" >/dev/null || fail 'Chrome or Chromium not found. Set CHROMIUM_BIN.'
+  command -v curl >/dev/null || fail 'curl is required to check browser startup.'
+
+  profile=$(mktemp -d "${TMPDIR:-/tmp}/with-chromium.XXXXXXXX")
+  "$browser" "${browser_args[@]}" \
+    --user-data-dir="$profile" \
+    --remote-debugging-address=127.0.0.1 \
+    --remote-debugging-port=0 \
+    --no-first-run \
+    --no-default-browser-check \
+    about:blank >"$profile/browser.log" 2>&1 &
+  browser_pid=$!
+
+  for ((attempt = 0; attempt < 60; attempt++)); do
+    kill -0 "$browser_pid" 2>/dev/null || break
+    if read_endpoint "$profile/DevToolsActivePort" \
+      && curl -q --noproxy '*' --max-time 0.25 --fail --silent \
+        "http://127.0.0.1:$port/json/version" >/dev/null; then
+      cdp_url="http://127.0.0.1:$port"
+      return
+    fi
+    sleep 0.25
+  done
+  tail -n 15 -- "$profile/browser.log" >&2
+  fail 'Browser did not start or its local DevTools endpoint was unreachable.'
+}
+
+cdp_url=
+if [[ $mode == attach ]]; then
+  chrome_config=${CHROME_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}}
+  user_data_dir=${CHROMIUM_USER_DATA_DIR:-${CHROME_USER_DATA_DIR:-$chrome_config/google-chrome}}
+  read_endpoint "$user_data_dir/DevToolsActivePort" \
+    || fail 'No valid browser endpoint found. Enable debugging in chrome://inspect/#remote-debugging or set CHROMIUM_USER_DATA_DIR.'
+else
+  launch_browser
+fi
+
+if [[ $1 == --check ]]; then
+  printf 'Chromium startup check passed.\n'
+  exit 0
+fi
+
+shift
+CHROMIUM_CDP_PORT=$port CHROMIUM_CDP_URL=$cdp_url CHROMIUM_CDP_WS_URL=$cdp_ws_url "$@" <&0 &
+command_pid=$!
+status=0
+wait "$command_pid" || status=$?
+command_pid=
+exit "$status"
